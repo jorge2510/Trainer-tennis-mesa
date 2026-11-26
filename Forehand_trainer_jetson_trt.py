@@ -4,7 +4,7 @@
   ENTRENADOR - GOLPE DE DERECHA (Forehand)
   Tenis de mesa - trt_pose (TensorRT) + OpenCV - Jetson Nano
 ==================================================================
-  Version adaptada de forehand_trainer.py (PC / MediaPipe)
+  Version adaptada 6 de forehand_trainer.py (PC / MediaPipe)
   para usar trt_pose (18 keypoints COCO) en el Jetson Nano.
 
   Uso:
@@ -50,6 +50,11 @@ CAP_WIDTH, CAP_HEIGHT = 640, 480  # resolucion de captura de camara
 CAP_FPS = 30
 CAMARA_INDICE = 0                 # camara USB (/dev/video0)
 CAMARA_MJPG = True                # si la camara da error o imagen negra -> False
+
+# v6.1 - rendimiento
+INFERENCIA_EN_HILO = True         # la red corre en paralelo con el dibujo/pantalla.
+                                  # Si algo falla (pantalla congelada, error CUDA) -> False
+PERFIL = True                     # cada 5 s imprime FPS y ms por etapa en la terminal
 
 
 def log(msg) -> None:
@@ -135,35 +140,41 @@ class Reglas:
     IMPORTANTE: la camara ve una proyeccion 2D. Con la camara ya fija en
     su posicion final, captura ~20 golpes con SPACE y ajusta estos
     valores con el resumen del Calibrador.
+
+    v6 (mas permisivo): desde la diagonal trasera el antebrazo apunta
+    hacia la mesa y en 2D el codo se ve mas cerrado de lo que esta, y
+    trt_pose tiene +/- 5-8 grados de ruido por articulacion. Por eso las
+    zonas ideales se ampliaron y los errores se reservan para casos claros.
     """
     # Codo (hombro-codo-muneca)
-    codo_ideal_min:     float = 100.0
-    codo_ideal_max:     float = 135.0
-    codo_warn_min:      float = 90.0     # por debajo -> error
-    codo_warn_max:      float = 150.0    # por encima -> error
+    codo_ideal_min:     float = 90.0     # v5: 100
+    codo_ideal_max:     float = 145.0    # v5: 135
+    codo_warn_min:      float = 75.0     # por debajo -> error   (v5: 90)
+    codo_warn_max:      float = 160.0    # por encima -> error   (v5: 150)
 
     # Caida de muneca: (y_muneca - y_codo) / largo del brazo superior
     # 0.0 = muneca a la altura del codo; positivo = muneca mas baja
-    muneca_caida_warn:  float = 0.30
-    muneca_caida_error: float = 0.70
+    muneca_caida_warn:  float = 0.45     # v5: 0.30
+    muneca_caida_error: float = 0.90     # v5: 0.70
 
     # Rodilla dominante (cadera-rodilla-tobillo)
-    rodilla_ideal_min:  float = 135.0
-    rodilla_ideal_max:  float = 165.0
-    rodilla_error_min:  float = 120.0    # muy agachado
-    rodilla_error_max:  float = 170.0    # piernas rectas
+    rodilla_ideal_min:  float = 125.0    # v5: 135
+    rodilla_ideal_max:  float = 168.0    # v5: 165
+    rodilla_error_min:  float = 110.0    # muy agachado        (v5: 120)
+    rodilla_error_max:  float = 175.0    # piernas rectas      (v5: 170)
+    rodilla_apoyo_max:  float = 175.0    # aviso leve: rodilla de apoyo recta
 
     # Estabilidad de rodilla durante el golpe (rango en grados, solo aviso).
     # Bankosz & Winiarski (2018) reportan rangos de flexo-extension de
     # rodilla de mas de 40 grados en la fase de golpe del topspin de elite,
     # asi que un rango moderado es normal; solo avisamos si es muy grande.
-    rodilla_rango_warn:  float = 35.0
+    rodilla_rango_warn:  float = 45.0    # v5: 35
 
     # Filtro de oclusion del brazo
     antebrazo_ratio_min: float = 0.35    # antebrazo / brazo superior
     antebrazo_ratio_max: float = 2.20
     codo_min_fisico:     float = 40.0    # por debajo es lectura imposible
-    muneca_cabeza_min:   float = 0.50    # distancia muneca-cabeza / brazo sup.
+    muneca_cabeza_min:   float = 0.35    # distancia muneca-cabeza / brazo sup. (v5: 0.50)
     brazo_sup_min_px:    float = 12.0    # brazo demasiado pequeno = muy lejos
 
 
@@ -250,6 +261,9 @@ class SelectorJugador:
     FRAMES_OLVIDO  = 15     # frames sin ver al jugador antes de re-elegir
     SOLAPE_MAX     = 0.05   # fraccion del recuadro del jugador cubierta por otro
     MARGEN_BOX     = 0.03   # margen alrededor del recuadro del jugador
+    ALTO_INTERF    = 0.60   # v6: una persona mas pequena que el 60 % del
+                            # jugador esta lejos (companero al otro lado de la
+                            # mesa) y no puede mezclarse con su esqueleto
 
     def __init__(self):
         self.centro_prev: Optional[Tuple[float, float]] = None
@@ -320,7 +334,9 @@ class SelectorJugador:
         bj = elegido[5]
         box_j = (bj[0] - m, bj[1] - m, bj[2] + m, bj[3] + m)
         for p in personas:
-            if p[0] != elegido[0] and self._solape(box_j, p[5]) > self.SOLAPE_MAX:
+            if p[0] == elegido[0] or p[2] < self.ALTO_INTERF * elegido[2]:
+                continue
+            if self._solape(box_j, p[5]) > self.SOLAPE_MAX:
                 self.interferencia = True
                 break
         return elegido[0]
@@ -425,28 +441,67 @@ class Golpe:
     frames:        int
     foto:          Optional[bytes] = None                 # JPEG del impacto
     kp_foto:       Dict[int, Tuple[float, float]] = field(default_factory=dict)
+    subida:        float = 0.0                            # v6: recorrido de la subida
+
+
+def eje_golpe(kp: Dict[int, "Punto"], mano: str, W: int, H: int) -> np.ndarray:
+    """
+    Direccion (en pixeles de la imagen) hacia la que avanza la muneca en
+    el swing hacia adelante del drive: hacia ARRIBA y hacia el lado del
+    hombro contrario al brazo que golpea. Si no se ven los dos hombros,
+    se usa solo "hacia arriba".
+    """
+    arriba = np.array([0.0, -1.0])
+    idx = _IDX[mano]
+    otro = 5 if mano == "derecha" else 6          # hombro contrario (COCO)
+    if idx["hombro"] in kp and otro in kp:
+        a = pt_arr(kp[otro], W, H) - pt_arr(kp[idx["hombro"]], W, H)
+        n = float(np.linalg.norm(a))
+        if n > 1e-3:
+            v = arriba + 0.5 * a / n
+            return v / float(np.linalg.norm(v))
+    return arriba
 
 
 class DetectorGolpe:
     """
-    Maquina de estados sobre la velocidad de la muneca, medida en
-    "largos de brazo superior por frame" (asi no depende de la distancia
-    a la camara ni confunde caminar con golpear).
+    v6 - cuenta UN golpe por cada SUBIDA de la muneca.
 
-      reposo --(vel > VEL_INICIO)--> golpe --(vel < VEL_FIN x FRAMES_FIN)--> fin
-    Al terminar, el golpe es valido si la muneca recorrio al menos
-    MIN_RECORRIDO largos de brazo. El frame de maxima velocidad se toma
-    como el impacto (a ~12 FPS es una aproximacion de +/- 1 frame), igual
-    que el criterio de velocidad de muneca usado por Lyu et al. (2025).
-    v5: guarda una copia del frame LIMPIO de maxima velocidad (solo cuando
-    aparece un nuevo maximo, 2-5 copias por golpe) para la foto del resumen.
+    En un peloteo continuo la muneca nunca se queda quieta entre un golpe
+    y el siguiente, asi que la maquina de v5 ("arranca con velocidad,
+    termina cuando se queda quieta") juntaba varios golpes en uno o los
+    descartaba. Ahora se sigue la posicion de la muneca proyectada sobre
+    el "eje del golpe" (arriba + hacia el hombro contrario), medida en
+    largos de brazo superior:
+
+      reposo:    sigue el punto mas bajo (VALLE) de la muneca
+         --(sube SUBIDA_INICIO desde el valle)-->
+      subiendo:  sigue el punto mas alto (CIMA)
+         --(baja BAJADA_FIN desde la cima, o se queda quieta
+            FRAMES_FIN frames, o pasan MAX_FRAMES)--> cierre
+
+    El golpe cuenta si la subida total llega a SUBIDA_MIN, la velocidad
+    pico a VEL_PICO_MIN y pasaron REFRACTARIO s desde el golpe anterior.
+    El impacto es el frame de maxima velocidad de la subida (con el brazo
+    medible). Cada cierre inmediatamente vuelve a buscar un valle, asi
+    que el backswing del golpe siguiente no se pierde.
+
+    Si DEBUG es True, cada subida descartada se imprime en la terminal con
+    el motivo, para ajustar los umbrales en la cancha.
     """
-    VEL_INICIO    = 0.35
-    VEL_FIN       = 0.20
-    FRAMES_FIN    = 2
-    MAX_FRAMES    = 24
-    MIN_RECORRIDO = 1.5
-    MAX_SIN_BRAZO = 3
+    SUBIDA_INICIO = 0.30   # largos de brazo sobre el valle para arrancar
+    SUBIDA_MIN    = 0.60   # subida minima para contar el golpe
+    BAJADA_FIN    = 0.25   # bajada desde la cima que cierra el golpe
+    VEL_PICO_MIN  = 0.22   # velocidad pico minima (largos de brazo / frame)
+    VEL_QUIETO    = 0.08   # por debajo, la muneca se considera quieta
+    FRAMES_FIN    = 3
+    MAX_FRAMES    = 18     # ~1.5 s a 12 FPS
+    MAX_SIN_BRAZO = 4      # frames sin muneca tolerados dentro de un golpe
+    SALTO_MAX     = 2.5    # salto imposible en 1 frame -> lectura falsa
+    REFRACTARIO   = 0.30   # s minimos entre dos golpes
+    PRE_FRAMES    = 10     # frames guardados desde el valle
+    SUAVE         = 0.7    # suavizado de la posicion (1 = sin suavizar)
+    DEBUG         = True
 
     def __init__(self):
         self.n = 0
@@ -457,80 +512,158 @@ class DetectorGolpe:
         return self._activo
 
     def reiniciar(self):
-        self._prev = None
+        self._prev = None            # muneca del frame anterior (px)
+        self._p = None               # posicion suavizada sobre el eje
+        self._L = None               # largo del brazo superior suavizado (px)
+        self._eje = None             # eje del golpe suavizado
         self._activo = False
-        self._buf = []
+        self._valle = None
+        self._cima = None
+        self._pre = deque(maxlen=self.PRE_FRAMES)
+        self._seg = []
         self._quietos = 0
-        self._recorrido = 0.0
         self._sin_brazo = 0
-        self._d_max = -1.0
-        self._frame_max = None
+        self._t_ultimo = -1e9
+        self._golpe_pendiente = None
 
+    # ---------- entradas ----------
     def frame_sin_brazo(self):
-        """Frame con el brazo oculto: no corta el golpe de inmediato."""
+        """Frame sin muneca o con interferencia: no corta el golpe de inmediato."""
         self._prev = None
-        if self._activo:
-            self._sin_brazo += 1
-            if self._sin_brazo > self.MAX_SIN_BRAZO:
-                self.reiniciar()
-
-    def _nuevo_maximo(self, d: float, frame):
-        if d > self._d_max:
-            self._d_max = d
-            self._frame_max = frame.copy() if frame is not None else None
-
-    def actualizar(self, muneca_px: np.ndarray, largo_sup: float,
-                   res: "Resultado", frame: Optional[np.ndarray] = None) -> Optional[Golpe]:
-        """frame debe estar LIMPIO (antes de dibujar el HUD encima)."""
-        if self._prev is None:
-            self._prev = muneca_px
+        self._sin_brazo += 1
+        if self._sin_brazo <= self.MAX_SIN_BRAZO:
             return None
-        d = float(np.linalg.norm(muneca_px - self._prev)) / max(largo_sup, 1e-6)
+        if self._activo:
+            g = self._cerrar(time.time())
+            if g is not None:
+                self._golpe_pendiente = g
+        self._valle, self._p = None, None
+        self._pre.clear()
+        return None
+
+    def pendiente(self) -> Optional[Golpe]:
+        """Golpe que se cerro durante un hueco sin brazo (se entrega despues)."""
+        g = getattr(self, "_golpe_pendiente", None)
+        self._golpe_pendiente = None
+        return g
+
+    def actualizar(self, muneca_px: np.ndarray, largo_sup: Optional[float],
+                   res: "Resultado", frame: Optional[np.ndarray] = None,
+                   eje: Optional[np.ndarray] = None,
+                   ahora: Optional[float] = None) -> Optional[Golpe]:
+        """frame debe estar LIMPIO (antes de dibujar el HUD encima)."""
+        ahora = time.time() if ahora is None else ahora
+        g = self.pendiente()
+        if g is not None:
+            return g
+
+        # largo de referencia del brazo superior (suavizado, sin saltos)
+        if largo_sup is not None and largo_sup > 1.0:
+            if self._L is None:
+                self._L = largo_sup
+            elif 0.6 * self._L < largo_sup < 1.6 * self._L:
+                self._L = 0.8 * self._L + 0.2 * largo_sup
+        if self._L is None:
+            return None
+
+        # eje del golpe: muy suavizado (la postura base, no el giro del tronco)
+        if eje is not None:
+            self._eje = eje if self._eje is None else 0.95 * self._eje + 0.05 * eje
+            self._eje = self._eje / max(float(np.linalg.norm(self._eje)), 1e-6)
+        e = self._eje if self._eje is not None else np.array([0.0, -1.0])
+
+        # velocidad (para elegir el impacto) y filtro de saltos imposibles
+        d = 0.0
+        if self._prev is not None:
+            d = float(np.linalg.norm(muneca_px - self._prev)) / self._L
+            if d > self.SALTO_MAX:
+                self._prev = None
+                return self.frame_sin_brazo()
         self._prev = muneca_px
         self._sin_brazo = 0
 
+        p = float(np.dot(muneca_px, e)) / self._L
+        self._p = p if self._p is None else self.SUAVE * p + (1 - self.SUAVE) * self._p
+        p = self._p
+        # v6.1: solo se copia el frame (0.9 MB) si la muneca se mueve; el
+        # impacto siempre es un frame rapido, los quietos no hacen falta.
+        copiar = frame is not None and d >= self.VEL_QUIETO
+        entrada = (d, res, frame.copy() if copiar else None)
+
         if not self._activo:
-            if d > self.VEL_INICIO:
+            if self._valle is None or p < self._valle:
+                self._valle = p                     # nuevo punto mas bajo
+                self._pre.clear()
+            self._pre.append(entrada)
+            if p - self._valle >= self.SUBIDA_INICIO:
                 self._activo = True
-                self._buf = [(d, res)]
-                self._recorrido = d
+                self._seg = list(self._pre)
+                self._cima = p
                 self._quietos = 0
-                self._nuevo_maximo(d, frame)
             return None
 
-        self._buf.append((d, res))
-        self._recorrido += d
-        self._nuevo_maximo(d, frame)
-        self._quietos = self._quietos + 1 if d < self.VEL_FIN else 0
-        if self._quietos >= self.FRAMES_FIN or len(self._buf) >= self.MAX_FRAMES:
-            return self._cerrar()
+        self._seg.append(entrada)
+        self._cima = max(self._cima, p)
+        self._quietos = self._quietos + 1 if d < self.VEL_QUIETO else 0
+        if (self._cima - p >= self.BAJADA_FIN or self._quietos >= self.FRAMES_FIN
+                or len(self._seg) >= self.MAX_FRAMES):
+            g = self._cerrar(ahora)
+            # el punto donde termino este golpe es el nuevo valle provisional
+            self._valle = p
+            self._pre.clear()
+            self._pre.append(entrada)
+            return g
         return None
 
-    def _cerrar(self) -> Optional[Golpe]:
-        buf, recorrido, frame_imp = self._buf, self._recorrido, self._frame_max
-        prev = self._prev
-        self.reiniciar()
-        self._prev = prev
-        if recorrido < self.MIN_RECORRIDO or len(buf) < 2:
+    # ---------- cierre ----------
+    def _cerrar(self, ahora: float) -> Optional[Golpe]:
+        seg, valle, cima = self._seg, self._valle, self._cima
+        self._activo, self._seg, self._quietos = False, [], 0
+        if not seg or valle is None or cima is None:
             return None
 
-        d_pico, res_imp = max(buf, key=lambda b: b[0])
+        subida = cima - valle
+        d_pico = max(b[0] for b in seg)
+        motivo = None
+        if subida < self.SUBIDA_MIN:
+            motivo = "subida %.2f (min %.2f)" % (subida, self.SUBIDA_MIN)
+        elif d_pico < self.VEL_PICO_MIN:
+            motivo = "vel %.2f (min %.2f)" % (d_pico, self.VEL_PICO_MIN)
+        elif ahora - self._t_ultimo < self.REFRACTARIO:
+            motivo = "muy seguido del golpe anterior"
+        if motivo is not None:
+            if self.DEBUG:
+                log("[DESCARTADO] %s | subida %.2f vel %.2f frames %d"
+                    % (motivo, subida, d_pico, len(seg)))
+            return None
 
-        # Rango de rodilla durante el golpe, con mediana de 3 para quitar ruido
-        rod = [b[1].angulos["rodilla"] for b in buf if "rodilla" in b[1].angulos]
+        # impacto: maxima velocidad entre los frames con el brazo medible
+        con_foto = [b for b in seg if b[2] is not None] or seg
+        medibles = [b for b in con_foto if b[1] is not None and "codo" in b[1].angulos]
+        d_imp, res_imp, frame_imp = max(medibles or con_foto, key=lambda b: b[0])
+
+        # rango de rodilla durante la subida, con mediana de 3 para quitar ruido
+        rod = [b[1].angulos["rodilla"] for b in seg
+               if b[1] is not None and "rodilla" in b[1].angulos]
         rango = None
         if len(rod) >= 3:
             suav = [sorted(rod[i - 1:i + 2])[1] for i in range(1, len(rod) - 1)]
             rango = max(suav) - min(suav) if len(suav) >= 2 else None
 
         foto, kpf = capturar_foto(frame_imp, res_imp.kp)
+        self._t_ultimo = ahora
         self.n += 1
-        return Golpe(self.n, res_imp, d_pico, rango, len(buf), foto, kpf)
+        return Golpe(self.n, res_imp, d_pico, rango, len(seg), foto, kpf, subida)
 
 
 # ==============================================================
 # ANALISIS DE POSTURA
 # ==============================================================
+
+# Avisos LEVES: se muestran como consejo, pero no le quitan el "OK" al
+# golpe (v6). Un golpe OK es el que no tiene errores ni avisos importantes.
+CODIGOS_LEVES = ("rodilla_apoyo", "rodilla_rango")
+
 
 @dataclass
 class Resultado:
@@ -551,7 +684,8 @@ class Resultado:
 
     @property
     def es_optimo(self) -> bool:
-        return len(self.errores) == 0 and len(self.advertencias) == 0
+        return len(self.errores) == 0 and all(
+            c in CODIGOS_LEVES for c, sev in self.codigos if sev == 1)
 
 
 def _brazo_confiable(kp, idx, hombro, codo, muneca, a_codo, reglas, W, H):
@@ -656,7 +790,7 @@ def analizar(kp: Dict[int, Punto], mano: str, reglas: Reglas,
     if all(i in kp for i in ids_opp):
         a_rod_opp = angulo(*(pt_arr(kp[i], W, H) for i in ids_opp))
         res.angulos["rodilla_opp"] = a_rod_opp
-        if a_rod_opp > reglas.rodilla_error_max:
+        if a_rod_opp > reglas.rodilla_apoyo_max:
             res.advertencias.append("Dobla tambien la rodilla de apoyo")
             res.codigos.append(("rodilla_apoyo", 1))
 
@@ -2274,6 +2408,131 @@ def inferir(model_trt, parse_objects, prep: Preproceso, frame):
     return int(counts[0]), objects[0].numpy(), peaks[0].numpy()
 
 
+class Perfil:
+    """v6.1: tiempos por etapa (ms) y FPS, impresos cada SEG segundos."""
+    SEG = 5.0
+
+    def __init__(self, activo: bool):
+        self.activo = activo
+        self._ms: Dict[str, deque] = {}
+        self._n_inf = 0
+        self._lock = threading.Lock()
+        self._t0 = time.perf_counter()
+
+    def anotar(self, etapa: str, ms: float):
+        if not self.activo:
+            return
+        with self._lock:
+            self._ms.setdefault(etapa, deque(maxlen=120)).append(ms)
+            if etapa == "red":
+                self._n_inf += 1
+
+    def tal_vez_imprimir(self, fps_pantalla: float):
+        if not self.activo:
+            return
+        t = time.perf_counter()
+        if t - self._t0 < self.SEG:
+            return
+        with self._lock:
+            fps_inf = self._n_inf / (t - self._t0)
+            partes = ["%s %.0f" % (k, sum(v) / len(v)) for k, v in self._ms.items() if v]
+            self._n_inf, self._t0 = 0, t
+        log("[PERF] pantalla %.1f FPS | red %.1f FPS | ms: %s"
+            % (fps_pantalla, fps_inf, ", ".join(partes)))
+
+
+class _FuenteBase:
+    """Entrega paquetes (frame, n_personas, objs, pks) ya inferidos."""
+    def leer(self, ultimo_id: int, timeout: float = 1.0):
+        raise NotImplementedError
+
+    def _inferir(self, frame):
+        t0 = time.perf_counter()
+        with torch.no_grad():
+            cmap, paf = self.model(self.prep(frame))
+            cmap, paf = cmap.cpu(), paf.cpu()
+        t1 = time.perf_counter()
+        counts, objects, peaks = self.parse(cmap, paf)
+        t2 = time.perf_counter()
+        self.perfil.anotar("red", 1000 * (t1 - t0))
+        self.perfil.anotar("parse", 1000 * (t2 - t1))
+        return frame, int(counts[0]), objects[0].numpy(), peaks[0].numpy()
+
+
+class InferenciaDirecta(_FuenteBase):
+    """Como en v5: camara -> red -> dibujo -> pantalla, todo en secuencia."""
+    def __init__(self, cam, model, parse, prep, perfil):
+        self.cam, self.model, self.parse, self.prep, self.perfil = cam, model, parse, prep, perfil
+
+    @property
+    def vivo(self) -> bool:
+        return self.cam.vivo
+
+    def leer(self, ultimo_id: int, timeout: float = 1.0):
+        frame, nuevo = self.cam.leer(ultimo_id, timeout)
+        if frame is None:
+            return None, ultimo_id
+        return self._inferir(frame), nuevo
+
+    def detener(self):
+        pass
+
+
+class InferenciaHilo(_FuenteBase):
+    """
+    v6.1: la red corre en su propio hilo. Mientras el hilo principal
+    analiza, dibuja y muestra el frame N, la GPU ya esta procesando el
+    frame N+1 (TensorRT, la copia a CPU y OpenCV sueltan el GIL de Python,
+    asi que si corren en paralelo). Se entrega siempre el resultado MAS
+    NUEVO, sin cola de resultados viejos.
+    """
+    def __init__(self, cam, model, parse, prep, perfil):
+        self.cam, self.model, self.parse, self.prep, self.perfil = cam, model, parse, prep, perfil
+        self.vivo = True
+        self.error: Optional[str] = None
+        self._paquete = None
+        self._id = 0
+        self._cond = threading.Condition()
+        self._hilo = threading.Thread(target=self._bucle, daemon=True)
+        self._hilo.start()
+
+    def _bucle(self):
+        fid = 0
+        try:
+            while self.vivo:
+                frame, nuevo = self.cam.leer(fid)
+                if frame is None:
+                    if not self.cam.vivo:
+                        break
+                    continue
+                fid = nuevo
+                paquete = self._inferir(frame)
+                with self._cond:
+                    self._paquete = paquete
+                    self._id += 1
+                    self._cond.notify_all()
+        except Exception as e:             # pragma: no cover
+            self.error = repr(e)
+            log("[ERROR] Hilo de inferencia: %s" % self.error)
+            log("[INFO] Pon INFERENCIA_EN_HILO = False al inicio del archivo.")
+        with self._cond:
+            self.vivo = False
+            self._cond.notify_all()
+
+    def leer(self, ultimo_id: int, timeout: float = 1.0):
+        with self._cond:
+            if self._id == ultimo_id and self.vivo:
+                self._cond.wait(timeout)
+            if self._paquete is None or self._id == ultimo_id:
+                return None, ultimo_id
+            return self._paquete, self._id
+
+    def detener(self):
+        self.vivo = False
+        if self._hilo.is_alive():
+            self._hilo.join(timeout=1.0)
+
+
 # ==============================================================
 # MAIN - flujo: INICIO -> CUENTA (3 s) -> SESION -> RESUMEN
 # ==============================================================
@@ -2317,7 +2576,7 @@ def main():
     interf = False
 
     log("\n" + "=" * 58)
-    log("  GOLPE DE DERECHA - TENIS DE MESA (Jetson / trt_pose v5)")
+    log("  GOLPE DE DERECHA - TENIS DE MESA (Jetson / trt_pose v6.1)")
     log("=" * 58)
     model_trt, parse_objects = cargar_modelo_trt()
     prep = Preproceso()
@@ -2331,6 +2590,12 @@ def main():
     if not cam.vivo:
         log("[ERROR] No se pudo abrir la camara %d." % CAMARA_INDICE)
         return
+    perfil = Perfil(PERFIL)
+    if INFERENCIA_EN_HILO:
+        fuente = InferenciaHilo(cam, model_trt, parse_objects, prep, perfil)
+        log("[OK] Inferencia en hilo propio (v6.1)")
+    else:
+        fuente = InferenciaDirecta(cam, model_trt, parse_objects, prep, perfil)
     cv2.namedWindow(VENTANA, cv2.WINDOW_NORMAL)
     cv2.resizeWindow(VENTANA, 960, 720)
 
@@ -2359,22 +2624,23 @@ def main():
 
     fid = 0
     while True:
-        frame, fid_nuevo = cam.leer(fid)
-        if frame is None:
-            if not cam.vivo:
-                log("[ERROR] No se puede leer la camara.")
+        paquete, fid_nuevo = fuente.leer(fid)
+        if paquete is None:
+            if not fuente.vivo:
+                log("[ERROR] No se puede leer la camara o la inferencia se detuvo.")
                 break
             if (cv2.waitKey(1) & 0xFF) == ord('q'):
                 break
             continue
         fid = fid_nuevo
+        t_proc = time.perf_counter()
+        frame, count, objs, pks = paquete
         H, W = frame.shape[:2]
         fps = fps_c.tick()
         ahora = time.time()
 
-        # ---------- inferencia (se pausa solo con SPACE en sesion) ----------
+        # ---------- analisis (se pausa solo con SPACE en sesion) ----------
         if not PAUSA:
-            count, objs, pks = inferir(model_trt, parse_objects, prep, frame)
             obj_idx = sel_c.elegir(count, objs, pks)
             kp = obtener_keypoints(objs, pks, obj_idx)
             vivo = analizar(kp, MANO, REGLAS, W, H) if kp else None
@@ -2423,15 +2689,20 @@ def main():
 
                 # 1) ANALISIS primero, con el frame todavia LIMPIO (la foto
                 #    del impacto no debe llevar el HUD dibujado encima)
-                if vivo is None or interf:
-                    det_c.reiniciar()
-                elif vivo.brazo_ok:
-                    mun = pt_arr(kp[idx["muneca"]], W, H)
-                    largo_sup = float(np.linalg.norm(pt_arr(kp[idx["hombro"]], W, H)
-                                                     - pt_arr(kp[idx["codo"]], W, H)))
-                    nuevo = det_c.actualizar(mun, largo_sup, vivo, frame)
-                else:
+                # v6: el seguimiento de la muneca no depende de que el
+                # brazo sea "confiable" para medir angulos (al final del
+                # golpe la mano pasa cerca de la cabeza y antes eso cortaba
+                # el golpe). Una interferencia corta tampoco borra el golpe.
+                if vivo is None or interf or idx["muneca"] not in kp:
                     det_c.frame_sin_brazo()
+                else:
+                    mun = pt_arr(kp[idx["muneca"]], W, H)
+                    largo_sup = None
+                    if idx["codo"] in kp:
+                        largo_sup = float(np.linalg.norm(pt_arr(kp[idx["hombro"]], W, H)
+                                                         - pt_arr(kp[idx["codo"]], W, H)))
+                    nuevo = det_c.actualizar(mun, largo_sup, vivo, frame,
+                                             eje_golpe(kp, MANO, W, H), ahora)
 
                 if nuevo is not None:
                     evaluar_estabilidad_rodilla(nuevo.resultado, nuevo.rango_rodilla, REGLAS)
@@ -2440,11 +2711,13 @@ def main():
                     ultimo, t_ultimo = nuevo, ahora
                     calib.capturar(nuevo.resultado, MANO, "auto", nuevo.vel_pico)
                     r = nuevo.resultado
-                    log("[GOLPE #%d] %-8s codo %.0f | rodilla %.0f | caida %.0f%% | %s"
+                    log("[GOLPE #%d] %-8s codo %.0f | rodilla %.0f | caida %.0f%% | "
+                        "subida %.2f vel %.2f | %s"
                         % (nuevo.n, clase_de(r).upper(),
                            r.angulos.get("codo", float("nan")),
                            r.angulos.get("rodilla", float("nan")),
                            r.angulos.get("caida_muneca_%", float("nan")),
+                           nuevo.subida, nuevo.vel_pico,
                            consejo_principal(r) or "buen golpe"))
 
                 # 2) DIBUJO
@@ -2491,8 +2764,12 @@ def main():
             if disparo:
                 estado, t_cuenta = "CUENTA", ahora
 
+        t_mos = time.perf_counter()
         cv2.imshow(VENTANA, vista)
         k = cv2.waitKeyEx(1)
+        perfil.anotar("analisis+dibujo", 1000 * (t_mos - t_proc))
+        perfil.anotar("mostrar", 1000 * (time.perf_counter() - t_mos))
+        perfil.tal_vez_imprimir(fps)
         tecla = 255 if k == -1 else (k & 0xFF)
         if k in _FLECHA_DER:
             tecla = ord('n')
@@ -2559,6 +2836,7 @@ def main():
 
     if estado == "SESION" and sesion is not None:
         terminar_sesion()
+    fuente.detener()
     cam.liberar()
     cv2.destroyAllWindows()
     log(calib.resumen())
